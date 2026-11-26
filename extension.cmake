@@ -14,6 +14,7 @@ gufo_extension_target(
   SOURCES
     extension.cpp
     gsq/binder.cpp
+    gsq/hc_window_ops_export.cpp
     gsq/identity.cpp
   LINK_LIBRARIES
     gufo::qwen38_flash_next
