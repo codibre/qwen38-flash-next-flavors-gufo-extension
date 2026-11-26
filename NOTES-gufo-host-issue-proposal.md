@@ -131,3 +131,21 @@ Workflow win: candidate fixes for the verify/capture stride bug can iterate
 extension-side (8G-scoped module builds) without touching the serving host,
 then the winning behavior upstreams into the gufo default and the seam keeps
 older hosts working.
+
+## Seam implemented and run (2026-11-26, same day)
+
+Host branch `hc-window-seam` (off 831c55d3) carries the seam (hc_window_ops
+.hpp/.cpp, producers consult it, policy override forces the scalar epilogue)
+plus the NaN witness probes. The flavors module (extension @ 7e2f09b) calls
+`RegisterHcWindowOps` from its registration; the policy is inert unless the
+slot sets GSQ_CANONICAL_PARTS=1. Load-time validation passed (the installer
+dlopens the module: the cross-DSO bind through the host's dynamic list works).
+
+Experiment: atomic030 with GSQ_CANONICAL_PARTS=1. parts_probe confirms every
+pass — ntok 14208/14336/6404/2 — runs parts=10 (scalar canonical): capture and
+verify finally share one layout. The NaN is unchanged: same birth site
+(gdn_mixed layer=5 ntok=2 elems 123..126) and same cascade. So the inject row
+layout is exonerated as the poison source. The seam stands as the host
+feature to propose; the bug hunt moves to the inputs of the layer-5 attention
+mix in the first verify pass (HcMix reads xn/gate: xn from RmsNorm(res), gate
+from the HC-gate projection) — including the cross-pass Q8/half input caches.
