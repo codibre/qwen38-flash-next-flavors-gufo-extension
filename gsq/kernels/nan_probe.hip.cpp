@@ -13,12 +13,12 @@ namespace {
 
 struct NanBox {
   int n;
-  float v[8];
-  unsigned long long idx[8];
-  int tag[16];
-  int layer[16];
-  unsigned long long ntok[16];
-  unsigned long long pass[16];
+  float v[64];
+  unsigned long long idx[64];
+  int tag[64];
+  int layer[64];
+  unsigned long long ntok[64];
+  unsigned long long pass[64];
 };
 
 NanBox* g_box = nullptr;
@@ -37,13 +37,14 @@ __global__ void ScanF32Kernel(const float* d, unsigned long long n,
     const float v = d[i];
     if (!__builtin_isfinite(v) || (huge > 0.0f && fabsf(v) > huge)) {
       const int k = atomicAdd(&box->n, 1);
-      if (k < 8) {
-        box->v[k] = v;
-        box->idx[k] = i;
-        box->layer[k] = layer;
-        box->ntok[k] = ntok;
-        box->tag[k] = tagc;
-        box->pass[k] = pass;
+      if (k < 64 || k % 61 == 0) {  // full head + sparse tail sampling
+        const int slot = (k < 64) ? k : 63;
+        box->v[slot] = v;
+        box->idx[slot] = i;
+        box->layer[slot] = layer;
+        box->ntok[slot] = ntok;
+        box->tag[slot] = tagc;
+        box->pass[slot] = pass;
       }
     }
   }
@@ -62,13 +63,14 @@ __global__ void ScanF16Kernel(const __half* d, unsigned long long n,
     const float v = __half2float(d[i]);
     if (!__builtin_isfinite(v) || (huge > 0.0f && fabsf(v) > huge)) {
       const int k = atomicAdd(&box->n, 1);
-      if (k < 8) {
-        box->v[k] = v;
-        box->idx[k] = i;
-        box->layer[k] = layer;
-        box->ntok[k] = ntok;
-        box->tag[k] = tagc;
-        box->pass[k] = pass;
+      if (k < 64 || k % 61 == 0) {  // full head + sparse tail sampling
+        const int slot = (k < 64) ? k : 63;
+        box->v[slot] = v;
+        box->idx[slot] = i;
+        box->layer[slot] = layer;
+        box->ntok[slot] = ntok;
+        box->tag[slot] = tagc;
+        box->pass[slot] = pass;
       }
     }
   }
@@ -86,7 +88,7 @@ void EnsureBox() {
     for (;;) {
       const int n = __atomic_exchange_n(&g_box->n, 0, __ATOMIC_ACQ_REL);
       if (n > 0) {
-        const int m = n < 8 ? n : 8;
+        const int m = n < 64 ? n : 64;
         for (int k = 0; k < m; ++k) {
           std::fprintf(stderr,
                        "[gsq-nan] %c layer=%d ntok=%llu pass=%llu hit %d: %g "
@@ -102,7 +104,19 @@ void EnsureBox() {
   }).detach();
 }
 
+namespace {
+// Scans launched while the stream is capturing get baked into the graph and
+// fire at every replay, reporting stale buffer contents long after the pass
+// they were meant to witness (a captured scan has no data-flow ordering with
+// respect to the pass that produced the values). Refuse them: a witness must
+// observe the pass it runs next to, and only then.
+bool ScanCapturing(hipStream_t stream) {
+  hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+  if (hipStreamIsCapturing(stream, &st) != hipSuccess) return true;
+  return st != hipStreamCaptureStatusNone;
+}
 }  // namespace
+}  // namespace  (closes the probe helpers opened near the top)
 
 bool NanDbgEnabled() {
   static const bool on = std::getenv("GSQ_NAN") != nullptr;
@@ -123,12 +137,15 @@ void NanPassEnter() {
   if (NanDbgEnabled()) g_pass.fetch_add(1);
 }
 
+unsigned long long NanPassValue() { return g_pass.load(); }
+
 void NanScanF32(const float* d, std::size_t n, const char* what, int layer,
                 std::uint32_t ntok, hipStream_t stream) {
   if (!NanDbgEnabled() || d == nullptr || n == 0) return;
+  if (ScanCapturing(stream)) return;
   EnsureBox();
   if (g_box == nullptr) return;
-  ScanF32Kernel<<<2048, 256, 0, stream>>>(
+  ScanF32Kernel<<<8192, 256, 0, stream>>>(
       d, n, g_box, what != nullptr ? what[0] : '?', layer, ntok,
       g_pass.load(), NanHugeThreshold());
 }
@@ -136,9 +153,10 @@ void NanScanF32(const float* d, std::size_t n, const char* what, int layer,
 void NanScanF16(const __half* d, std::size_t n, const char* what, int layer,
                 std::uint32_t ntok, hipStream_t stream) {
   if (!NanDbgEnabled() || d == nullptr || n == 0) return;
+  if (ScanCapturing(stream)) return;
   EnsureBox();
   if (g_box == nullptr) return;
-  ScanF16Kernel<<<2048, 256, 0, stream>>>(
+  ScanF16Kernel<<<8192, 256, 0, stream>>>(
       d, n, g_box, what != nullptr ? what[0] : '?', layer, ntok,
       g_pass.load(), NanHugeThreshold());
 }

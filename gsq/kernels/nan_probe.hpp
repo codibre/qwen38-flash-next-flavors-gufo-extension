@@ -18,6 +18,7 @@ namespace gufo::ext::gsq {
 
 // One pass id per MoE stage invocation; scans and launch checks report it.
 void NanPassEnter();
+unsigned long long NanPassValue();
 
 void NanScanF32(const float* d, std::size_t n, const char* what, int layer,
                 std::uint32_t ntok, hipStream_t stream);

@@ -149,3 +149,42 @@ layout is exonerated as the poison source. The seam stands as the host
 feature to propose; the bug hunt moves to the inputs of the layer-5 attention
 mix in the first verify pass (HcMix reads xn/gate: xn from RmsNorm(res), gate
 from the HC-gate projection) — including the cross-pass Q8/half input caches.
+
+
+---
+
+## UPDATE 2026-11-27 (overnight hunt, w17-w26 probes) — the issue is at the FLAVOR×CACHE×MTP intersection, NOT plain host
+
+New decisive evidence (all via llama-swap atomic030 test slot, deterministic poisoned body = 140-msg/61-tool hermes request dump, greedy):
+
+1. **The poison is a mid-run corruption of a STATIC weight**: mixer gammas
+   (`blk.5/6.hc_attn_norm.weight`, F32, 10240 elems) acquire exactly 143 sNaNs at
+   elems 123..1519 during decode (~1400 passes in). The GGUF file itself audits
+   NaN-free (gguf-py scan of all 181 `_norm.weight` tensors = 0 NaN).
+2. **Pointer atlas rules out aliasing** (`GAMMA-PTS` probe): gamma=0x74de_cc..
+   (weight arena) vs xn/res/block=0x74cc.. (activation arena). The corruption is
+   a rogue device WRITE into the weight arena.
+3. **Owner-rule A/B on the same test binary**: base GGUF (no flavors, MTP ON,
+   same body) = CLEAN (finish=length, 0 NaN). Flavors GGUF = dies.
+4. **`--cache-ram-bytes off` on the flavors slot = CLEAN** (finish=stop, 0 NaN)
+   while MTP stays ON. No-MTP was already known clean; no-tools twin clean.
+   => The writer fires only when component-cache checkpoint capture/restore,
+   MTP, and flavor window-ops bodies are all active. The `checkpoint hidden
+   rows`/frontier-row finish path in the prefill/decode epilogue and the module
+   window-ops capture bodies (`gsq/hc_window_ops_export.cpp`) are the suspects;
+   a row-stride/destination mismatch in the module capture body best fits
+   (identity/host bodies = clean; canonical-parts experiment didn't fix, so it
+   is a destination-bounds issue, not a layout choice).
+5. Death vehicle (unchanged): gpu-verified MTP rows go all-NaN; greedy sampler
+   (temperature=0 — hermes default) hits `logit distribution contains no finite
+   values`. The constrained tool grammar is the content trigger that reproduces
+   deterministically; unconstrained long runs can hit it too (capture-timed).
+
+**Interim mitigation (verified)**: flavors slots run with `--cache-ram-bytes off`
+(costs checkpoint reuse, kills the death). Root fix targets the module capture
+destination arithmetic; host belt-and-suspenders = guard `checkpoint hidden
+rows` memcpy bounds against the session target slab.
+
+Reproducible matrix and probe kit on request (banner-tagged builds w22-w26,
+`GUFO_EPTRACE=1 GUFO_NAN_HOST=1` witness suite incl. `comb_in_gamma` static
+watcher and `GAMMA-PTS` address dump).
