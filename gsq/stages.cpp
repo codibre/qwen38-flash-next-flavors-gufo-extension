@@ -108,11 +108,13 @@ public:
     route_vacuous_ = false;
     wmma::DecodeRoutes(in.ids, counts_, bounds_, cursors_, rows_token_lin_,
                        rows_slot_lin_, slot_rows, k, w.experts(), ctx.stream);
+    ctx.defaults.GammaProbe("r_decroutes", ctx.layer.index());
     route_tile_rows_ = wmma::RoutedTileRows(slot_rows, w.experts());
     route_capacity_ = wmma::RoutedTileCapacity(slot_rows, w.experts(),
                                                route_tile_rows_);
     wmma::RoutedTiles(counts_, tiles_, w.experts(), route_tile_rows_,
                       route_capacity_, ctx.stream);
+    ctx.defaults.GammaProbe("r_tiles", ctx.layer.index());
     if (hipGetLastError() != hipSuccess) {
       if (ctx.error != nullptr && ctx.error->empty()) {
         *ctx.error = "gsq: flavor tile map launch failed";
@@ -173,6 +175,7 @@ public:
       return false;
     }
     NanLaunchCheck("lin_gemm", ctx.layer.index());
+    ctx.defaults.GammaProbe("r_proj", ctx.layer.index());
     if (NanDbgEnabled())
       NanScanF32(out, static_cast<std::size_t>(in.rows) * in.slots * w.rows(),
                  in.slots == 1 ? "M" : "m", ctx.layer.index(), ctx.n_tokens,
@@ -425,10 +428,12 @@ public:
                          routing.scratch.rows_slot, rows, used, experts,
                          ctx.stream);
       NanLaunchCheck("decode_routes", ctx.layer.index());
+    ctx.defaults.GammaProbe("m_routes", ctx.layer.index());
     }
     wmma::RoutedTiles(routing.scratch.expert_counts, tiles_, experts,
                       tile_rows, capacity, ctx.stream);
     NanLaunchCheck("routed_tiles", ctx.layer.index());
+    ctx.defaults.GammaProbe("m_tiles", ctx.layer.index());
 
     const auto gate_type =
         static_cast<wmma::WeightType>(FlavorType(gate.format_state()));
@@ -450,6 +455,7 @@ public:
       return false;
     }
     NanLaunchCheck("gate_gemm", ctx.layer.index());
+    ctx.defaults.GammaProbe("m_gate", ctx.layer.index());
     static const bool scratch_zero =
         std::getenv("GSQ_SCRATCH_ZERO") != nullptr;
     if (scratch_zero) {
@@ -473,6 +479,7 @@ public:
       return false;
     }
     NanLaunchCheck("up_gemm", ctx.layer.index());
+    ctx.defaults.GammaProbe("m_up", ctx.layer.index());
     // The down GEMM reads the SwiGLU output the up projection staged at the
     // global routing-slot rows; the kernel indexes activations by slot
     // (rows_slot doubles as the input map, matching the host's own route).
@@ -491,6 +498,7 @@ public:
       return false;
     }
     NanLaunchCheck("down_gemm", ctx.layer.index());
+    ctx.defaults.GammaProbe("m_down", ctx.layer.index());
     if (NanDbgEnabled()) {
       NanScanF32(routing.scratch.gate,
                  static_cast<std::size_t>(rows) * gate.rows(), "gate",
