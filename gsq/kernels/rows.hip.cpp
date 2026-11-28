@@ -99,7 +99,7 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
   static const bool route_dbg = std::getenv("GSQ_ROUTE_DBG") != nullptr;
   static std::uint32_t* dbg = nullptr;
   if (route_dbg && dbg == nullptr)
-    hipMalloc(&dbg, 8 * sizeof(std::uint32_t));
+    (void)hipMalloc(&dbg, 8 * sizeof(std::uint32_t));
   hipLaunchKernelGGL(DecodeRoutesKernel, dim3(1), dim3(1024), 0, stream, ids,
                      counts, pad_bounds, cursors, rows_token, rows_slot, slots,
                      k, n_experts, route_dbg ? dbg : nullptr);
@@ -108,9 +108,12 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
     std::uint32_t h[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     const bool sync_ok = hipMemcpy(h, dbg, sizeof h, hipMemcpyDeviceToHost) ==
                          hipSuccess;
-    // Print every call for the first 24, then only when out-of-range ids
-    // appear, plus a heartbeat every 512 calls.
-    if (sync_ok && (calls < 24 || h[1] != 0u || (calls & 511u) == 0u)) {
+    // Print every call for the first 24, any call whose geometry can reach
+    // the gamma VA past the main scratch end, when out-of-range ids appear,
+    // plus a heartbeat every 512 calls.
+    if (sync_ok &&
+        (calls < 24 || h[1] != 0u || h[2] >= 60000u || h[3] >= 49000u ||
+         (calls & 511u) == 0u)) {
       std::fprintf(stderr,
                    "[gsq-route] slot=%p tok=%p cnt=%p bnd=%p cur=%p ids=%p "
                    "slots=%u k=%u E=%u max_id=%u bad_ids=%u pad_total=%u "
@@ -118,7 +121,8 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
                    static_cast<void*>(rows_slot),
                    static_cast<void*>(rows_token),
                    static_cast<void*>(counts), static_cast<void*>(pad_bounds),
-                   static_cast<void*>(cursors), static_cast<void*>(ids), slots,
+                   static_cast<const void*>(cursors),
+                   static_cast<const void*>(ids), slots,
                    k, n_experts, h[0], h[1], h[2], h[3], h[4], h[5]);
       std::fflush(stderr);
     }
