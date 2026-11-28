@@ -100,10 +100,28 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
   static std::uint32_t* dbg = nullptr;
   if (route_dbg && dbg == nullptr)
     (void)hipMalloc(&dbg, 8 * sizeof(std::uint32_t));
+  // Never touch the witness buffer around a capture: a D2H in flight while
+  // the stream is capturing aborts the whole graph capture (proved by w95,
+  // which turned every MTP decode into "graph capture end" failures).
+  hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
+  (void)hipStreamIsCapturing(stream, &cap);
+  const bool dbg_now = route_dbg && dbg != nullptr &&
+                       cap == hipStreamCaptureStatusNone;
   hipLaunchKernelGGL(DecodeRoutesKernel, dim3(1), dim3(1024), 0, stream, ids,
                      counts, pad_bounds, cursors, rows_token, rows_slot, slots,
-                     k, n_experts, route_dbg ? dbg : nullptr);
-  if (route_dbg && dbg != nullptr) {
+                     k, n_experts, dbg_now ? dbg : nullptr);
+  if (route_dbg && !dbg_now && slots >= 40000u) {
+    // Fat geometry (only verify/draft passes get this big) inside a capture:
+    // args-only print, witness buffer must stay untouched.
+    std::fprintf(stderr,
+                 "[gsq-route] FAT-ARGS(capturing) slots=%u k=%u E=%u "
+                 "tok=%p slot=%p ids=%p\n",
+                 slots, k, n_experts, static_cast<void*>(rows_token),
+                 static_cast<void*>(rows_slot),
+                 static_cast<const void*>(ids));
+    std::fflush(stderr);
+  }
+  if (dbg_now) {
     static unsigned calls = 0;
     std::uint32_t h[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     const bool sync_ok = hipMemcpy(h, dbg, sizeof h, hipMemcpyDeviceToHost) ==
