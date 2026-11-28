@@ -1,5 +1,8 @@
 #include "gsq/kernels/rows.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace gufo::ext::gsq::wmma {
 
 namespace {
@@ -9,6 +12,14 @@ namespace {
 /// a later narrower pass cannot read stale assignments through it. Mirrors
 /// the host kernels RoutedPadBoundsKernel and RoutedScatterKernel exactly
 /// (cursor reset included); `k` is the slots per token (routing used).
+///
+/// `dbg` (nullable) is a NaN-hunt witness: it records the route geometry —
+/// max id seen, ids out of the expert range, padded total, the highest row
+/// index written and the write counts — so a wild/padding overflow can be
+/// named from the host without slowing the production path. Layout:
+/// [0]=max id (>=0 only), [1]=#ids >= n_experts, [2]=padded total,
+/// [3]=max `at` written by scatter/padding, [4]=scatter writes,
+/// [5]=padding writes.
 __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
                                    std::uint32_t* __restrict__ counts,
                                    std::int32_t* __restrict__ pad_bounds,
@@ -16,15 +27,26 @@ __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
                                    std::int32_t* __restrict__ rows_token,
                                    std::int32_t* __restrict__ rows_slot,
                                    std::uint32_t slots, std::uint32_t k,
-                                   std::uint32_t n_experts) {
+                                   std::uint32_t n_experts,
+                                   std::uint32_t* __restrict__ dbg) {
+  if (dbg != nullptr) {
+    for (std::uint32_t i = threadIdx.x; i < 8; i += blockDim.x)
+      dbg[i] = 0u;
+  }
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     counts[e] = 0u;
     cursors[e] = 0;
   }
   __syncthreads();
   for (std::uint32_t s = threadIdx.x; s < slots; s += blockDim.x) {
-    if (ids[s] >= 0) {
-      atomicAdd(&counts[ids[s]], 1u);
+    const std::int32_t v = ids[s];
+    if (v >= 0) {
+      atomicAdd(&counts[v], 1u);
+    }
+    if (dbg != nullptr && v >= 0) {
+      atomicMax(&dbg[0], static_cast<std::uint32_t>(v));
+      if (static_cast<std::uint32_t>(v) >= n_experts)
+        atomicAdd(&dbg[1], 1u);
     }
   }
   __syncthreads();
@@ -35,6 +57,8 @@ __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
       running += (counts[e] + 15u) / 16u * 16u;
     }
     pad_bounds[n_experts] = running;
+    if (dbg != nullptr)
+      dbg[2] = static_cast<std::uint32_t>(running);
   }
   __syncthreads();
   for (std::uint32_t s = threadIdx.x; s < slots; s += blockDim.x) {
@@ -45,6 +69,10 @@ __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
     const std::int32_t at = pad_bounds[e] + atomicAdd(&cursors[e], 1);
     rows_token[at] = static_cast<std::int32_t>(s / k);
     rows_slot[at] = static_cast<std::int32_t>(s);
+    if (dbg != nullptr) {
+      atomicMax(&dbg[3], static_cast<std::uint32_t>(at));
+      atomicAdd(&dbg[4], 1u);
+    }
   }
   __syncthreads();
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -53,6 +81,10 @@ __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
       const std::int32_t at = pad_bounds[e] + row;
       rows_token[at] = -1;
       rows_slot[at] = -1;
+      if (dbg != nullptr) {
+        atomicMax(&dbg[3], static_cast<std::uint32_t>(at));
+        atomicAdd(&dbg[5], 1u);
+      }
     }
   }
 }
@@ -64,9 +96,34 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
                   std::int32_t* rows_token, std::int32_t* rows_slot,
                   std::uint32_t slots, std::uint32_t k,
                   std::uint32_t n_experts, hipStream_t stream) {
+  static const bool route_dbg = std::getenv("GSQ_ROUTE_DBG") != nullptr;
+  static std::uint32_t* dbg = nullptr;
+  if (route_dbg && dbg == nullptr)
+    hipMalloc(&dbg, 8 * sizeof(std::uint32_t));
   hipLaunchKernelGGL(DecodeRoutesKernel, dim3(1), dim3(1024), 0, stream, ids,
                      counts, pad_bounds, cursors, rows_token, rows_slot, slots,
-                     k, n_experts);
+                     k, n_experts, route_dbg ? dbg : nullptr);
+  if (route_dbg && dbg != nullptr) {
+    static unsigned calls = 0;
+    std::uint32_t h[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const bool sync_ok = hipMemcpy(h, dbg, sizeof h, hipMemcpyDeviceToHost) ==
+                         hipSuccess;
+    // Print every call for the first 24, then only when out-of-range ids
+    // appear, plus a heartbeat every 512 calls.
+    if (sync_ok && (calls < 24 || h[1] != 0u || (calls & 511u) == 0u)) {
+      std::fprintf(stderr,
+                   "[gsq-route] slot=%p tok=%p cnt=%p bnd=%p cur=%p ids=%p "
+                   "slots=%u k=%u E=%u max_id=%u bad_ids=%u pad_total=%u "
+                   "max_at=%u scatter=%u pad_writes=%u\n",
+                   static_cast<void*>(rows_slot),
+                   static_cast<void*>(rows_token),
+                   static_cast<void*>(counts), static_cast<void*>(pad_bounds),
+                   static_cast<void*>(cursors), static_cast<void*>(ids), slots,
+                   k, n_experts, h[0], h[1], h[2], h[3], h[4], h[5]);
+      std::fflush(stderr);
+    }
+    ++calls;
+  }
 }
 
 }  // namespace gufo::ext::gsq::wmma
