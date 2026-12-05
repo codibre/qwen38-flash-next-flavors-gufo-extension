@@ -67,6 +67,15 @@ public:
     sizes_ = ComputeSizes(attachment.limits);
     std::uint8_t* p = static_cast<std::uint8_t*>(attachment.scratch);
     tiles_ = reinterpret_cast<std::int32_t*>(p);
+    if (NanDbgEnabled()) {
+      std::fprintf(stderr,
+                   "[gsq-nan] TILESGEO scratch=%p tiles_entries=%zu "
+                   "slot_rows_max=%zu expert_max=%zu blob_bytes=%zu\n",
+                   attachment.scratch, sizes_.tiles_entries,
+                   sizes_.slot_rows_max, sizes_.expert_max,
+                   ScratchBytes(attachment.limits));
+      std::fflush(stderr);
+    }
     p += Align4(sizes_.tiles_entries * sizeof(std::int32_t));
     counts_ = reinterpret_cast<std::uint32_t*>(p);
     p += Align4(sizes_.expert_max * sizeof(std::uint32_t));
@@ -112,6 +121,15 @@ public:
     route_tile_rows_ = wmma::RoutedTileRows(slot_rows, w.experts());
     route_capacity_ = wmma::RoutedTileCapacity(slot_rows, w.experts(),
                                                route_tile_rows_);
+    if (NanDbgEnabled() &&
+        (route_capacity_ > sizes_.tiles_entries || tiles_probe-- <= 0)) {
+      std::fprintf(stderr,
+                   "[gsq-nan] TILES-PROJ slot_rows=%u E=%u tr=%u cap=%u "
+                   "entries=%zu tiles=%p\n",
+                   slot_rows, w.experts(), route_tile_rows_, route_capacity_,
+                   sizes_.tiles_entries, (void*)tiles_);
+      std::fflush(stderr);
+    }
     wmma::RoutedTiles(counts_, tiles_, w.experts(), route_tile_rows_,
                       route_capacity_, ctx.stream);
     ctx.defaults.GammaProbe("r_tiles", ctx.layer.index());
@@ -430,6 +448,15 @@ public:
       NanLaunchCheck("decode_routes", ctx.layer.index());
     ctx.defaults.GammaProbe("m_routes", ctx.layer.index());
     }
+    if (NanDbgEnabled() &&
+        (capacity > sizes_.tiles_entries || tiles_overage-- <= 0)) {
+      std::fprintf(stderr,
+                   "[gsq-nan] TILES-WIDE layer=%d rows=%u E=%u tr=%u cap=%u "
+                   "entries=%zu tiles=%p\n",
+                   ctx.layer.index(), rows, experts, tile_rows, capacity,
+                   sizes_.tiles_entries, (void*)tiles_);
+      std::fflush(stderr);
+    }
     wmma::RoutedTiles(routing.scratch.expert_counts, tiles_, experts,
                       tile_rows, capacity, ctx.stream);
     NanLaunchCheck("routed_tiles", ctx.layer.index());
@@ -528,6 +555,8 @@ public:
 private:
  Sizes sizes_;
  std::int32_t* tiles_{nullptr};
+ std::int32_t tiles_overage{8};
+ std::int32_t tiles_probe{8};
  std::uint32_t* counts_{nullptr};
  std::int32_t* bounds_{nullptr};
  std::int32_t* cursors_{nullptr};

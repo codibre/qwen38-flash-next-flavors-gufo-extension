@@ -33,6 +33,9 @@ __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
     for (std::uint32_t i = threadIdx.x; i < 8; i += blockDim.x)
       dbg[i] = 0u;
   }
+  if (threadIdx.x == 0)
+    printf("[MOD-DECODE] tok=%p slot=%p slots=%u k=%u E=%u\n",
+           (void*)rows_token, (void*)rows_slot, slots, k, n_experts);
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     counts[e] = 0u;
     cursors[e] = 0;
@@ -79,6 +82,10 @@ __global__ void DecodeRoutesKernel(const std::int32_t* __restrict__ ids,
     const std::uint32_t padded = (counts[e] + 15u) / 16u * 16u;
     for (std::uint32_t row = counts[e]; row < padded; ++row) {
       const std::int32_t at = pad_bounds[e] + row;
+      if (at == 123 && row == counts[e] && threadIdx.x == e)
+        printf("[PADW-MOD] e=%u tok=%p slot=%p bounds=%d cnt=%u slots=%u\n",
+               e, (void*)rows_token, (void*)rows_slot, pad_bounds[e],
+               counts[e], slots);
       rows_token[at] = -1;
       rows_slot[at] = -1;
       if (dbg != nullptr) {
@@ -110,6 +117,19 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
   hipLaunchKernelGGL(DecodeRoutesKernel, dim3(1), dim3(1024), 0, stream, ids,
                      counts, pad_bounds, cursors, rows_token, rows_slot, slots,
                      k, n_experts, dbg_now ? dbg : nullptr);
+  if (route_dbg && !dbg_now) {
+    // Unconditional args print for captured launches (host-side only): the
+    // witness readback can never describe a captured call, so args are all
+    // we get. Cheap and capture-safe.
+    std::fprintf(stderr,
+                 "[gsq-route] ARGS(capturing) slots=%u k=%u E=%u tok=%p "
+                 "slot=%p ids=%p bnd=%p\n",
+                 slots, k, n_experts, static_cast<void*>(rows_token),
+                 static_cast<void*>(rows_slot),
+                 static_cast<const void*>(ids),
+                 static_cast<const void*>(pad_bounds));
+    std::fflush(stderr);
+  }
   if (route_dbg && !dbg_now && slots >= 40000u) {
     // Fat geometry (only verify/draft passes get this big) inside a capture:
     // args-only print, witness buffer must stay untouched.
@@ -130,7 +150,7 @@ void DecodeRoutes(const std::int32_t* ids, std::uint32_t* counts,
     // the gamma VA past the main scratch end, when out-of-range ids appear,
     // plus a heartbeat every 512 calls.
     if (sync_ok &&
-        (calls < 24 || h[1] != 0u || h[2] >= 60000u || h[3] >= 49000u ||
+        (calls < 24 || h[1] != 0u || h[2] >= 1000u || h[3] >= 49000u ||
          (calls & 511u) == 0u)) {
       std::fprintf(stderr,
                    "[gsq-route] slot=%p tok=%p cnt=%p bnd=%p cur=%p ids=%p "
