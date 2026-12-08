@@ -48,7 +48,7 @@
 // The extension's own ABI (src/model/kernels/rocm/kernels.hpp). Redeclared
 // here so the bench links against kernels.o without pulling the SDK headers;
 // the mangled names must match, which build.sh verifies with nm.
-namespace gufo::models::qwen38_flash_next::rocm {
+namespace gufo::models::qwen4exp::rocm {
 
 enum class WeightType : std::uint32_t {
   kF32 = 0, kF16 = 1, kQ5_1 = 7, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13,
@@ -72,9 +72,9 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream);
 
-}  // namespace gufo::models::qwen38_flash_next::rocm
+}  // namespace gufo::models::qwen4exp::rocm
 
-using gufo::models::qwen38_flash_next::rocm::WeightType;
+using gufo::models::qwen4exp::rocm::WeightType;
 
 namespace {
 
@@ -150,7 +150,7 @@ float TimeRun(hipEvent_t a, hipEvent_t b, const std::function<void()>& fn,
 #include <functional>
 
 int main(int argc, char** argv) {
-  using namespace gufo::models::qwen38_flash_next::rocm;
+  using namespace gufo::models::qwen4exp::rocm;
   Ctx c{};
   std::string type_name = "q2_0";
   int iters = 20;

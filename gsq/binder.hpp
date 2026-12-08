@@ -19,9 +19,9 @@
 
 namespace gufo::ext::gsq {
 
-using ::gufo::models::qwen38_flash_next::Config;
-using ::gufo::models::qwen38_flash_next::ModelWeights;
-using ::gufo::models::qwen38_flash_next::MtpWeights;
+using ::gufo::models::qwen4exp::Config;
+using ::gufo::models::qwen4exp::ModelWeights;
+using ::gufo::models::qwen4exp::MtpWeights;
 
 /// The FlavorState objects a binding attached, alive as long as the
 /// descriptors that point at them.

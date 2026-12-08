@@ -38,7 +38,7 @@ for w in "${want[@]}"; do
       syms="$(nm -C "$KERNELS_O" 2>/dev/null || true)"
       for sym in RoutedCompact RoutedTiles RoutedF16Gemm RoutedCompactRows; do
         case "$syms" in
-          *" T gufo::models::qwen38_flash_next::rocm::$sym("*) ;;
+          *" T gufo::models::qwen4exp::rocm::$sym("*) ;;
           *) echo "kernels.o does not define $sym (stale object?)" >&2; exit 1 ;;
         esac
       done

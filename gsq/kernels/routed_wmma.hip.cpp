@@ -8,7 +8,7 @@
 
 #include "gsq/kernels/iq_codebooks.hpp"
 
-namespace quant = gufo::models::qwen38_flash_next::iqref;
+namespace quant = gufo::models::qwen4exp::iqref;
 
 namespace gufo::ext::gsq::wmma {
 constexpr unsigned kThreads = 256;

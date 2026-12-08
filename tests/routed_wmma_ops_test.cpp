@@ -16,7 +16,7 @@
 #include "model/kernels/rocm/kernels.hpp"
 #include "model/kernels/rocm/mmq/qfn_mmq.h"
 
-namespace q = gufo::models::qwen38_flash_next::rocm;
+namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 
 void CheckHip(hipError_t error, const char* operation) {

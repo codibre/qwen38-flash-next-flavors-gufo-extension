@@ -19,7 +19,7 @@ namespace gufo::ext::gsq {
 
 /// Stages for a pruned ("flavor") artifact: defaults everywhere, the WMMA
 /// flavor MoE on the layers that need it.
-[[nodiscard]] std::unique_ptr<::gufo::ext::qwen::flash_next::Stages>
+[[nodiscard]] std::unique_ptr<::gufo::ext::qwen::qwen4exp::Stages>
 CreateGsqStages(std::string* error);
 
 }  // namespace gufo::ext::gsq

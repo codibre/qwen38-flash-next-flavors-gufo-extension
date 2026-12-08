@@ -18,7 +18,7 @@
 #include "model/kernels/rocm/mmq/qfn_mmq.h"
 #include "model/rope_scaling.hpp"
 
-namespace q = gufo::models::qwen38_flash_next::rocm;
+namespace q = gufo::models::qwen4exp::rocm;
 namespace {
 
 void CheckHip(hipError_t error, const char* operation) {
@@ -232,7 +232,7 @@ void CheckSsmProjection(const void* w, const __half* x, float* projected,
 void CheckAttentionProjection(
     const void* weights, const __half* input, const float* projected,
     std::uint32_t batch,
-    const gufo::models::qwen38_flash_next::YarnRope& yarn = {}) {
+    const gufo::models::qwen4exp::YarnRope& yarn = {}) {
   constexpr std::uint32_t start = 131069;
   const std::size_t query_bytes = (std::size_t(batch) * 6144 + 16) * 4;
   const std::size_t cache_bytes =
@@ -919,7 +919,7 @@ double Run(std::size_t batch, std::size_t m, std::size_t k, std::uint32_t seed,
                              static_cast<std::uint32_t>(batch));
     CheckAttentionProjection(
         d_w, d_x_half, d_f16, static_cast<std::uint32_t>(batch),
-        gufo::models::qwen38_flash_next::MakeYarnRope(
+        gufo::models::qwen4exp::MakeYarnRope(
             {.factor = 2.5F, .original_context = 262144}, 64, 1e7F));
   }
   (void)hipFree(d_w);

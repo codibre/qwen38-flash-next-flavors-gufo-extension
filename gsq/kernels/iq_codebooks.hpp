@@ -11,7 +11,7 @@
 
 #include <cstdint>
 
-namespace gufo::models::qwen38_flash_next::iqref {
+namespace gufo::models::qwen4exp::iqref {
 
 inline constexpr std::int8_t kValuesIq4Nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -536,4 +536,4 @@ inline constexpr std::uint64_t kIq2sGrid[1024] = {
     0x2B2B2B2B2B2B2B2BULL,
 };
 
-}  // namespace gufo::models::qwen38_flash_next::iqref
+}  // namespace gufo::models::qwen4exp::iqref

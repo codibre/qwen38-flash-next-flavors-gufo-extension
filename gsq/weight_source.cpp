@@ -18,7 +18,7 @@ namespace gufo::ext::gsq {
 namespace {
 
 using core::GgmlType;
-using models::qwen38_flash_next::Config;
+using models::qwen4exp::Config;
 
 /// Read past the end of every device tensor by the vectorized loads.
 constexpr std::size_t kTailMargin = 4096;

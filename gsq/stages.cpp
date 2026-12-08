@@ -9,7 +9,7 @@
 #include "gsq/kernels/rows.hpp"
 #include "gsq/kernels/routed_wmma.hpp"
 
-namespace fn = ::gufo::ext::qwen::flash_next;
+namespace fn = ::gufo::ext::qwen::qwen4exp;
 
 namespace gufo::ext::gsq {
 #include <cstdio>

@@ -21,7 +21,7 @@
 
 namespace gufo::ext::gsq {
 
-namespace fn = ::gufo::ext::qwen::flash_next;
+namespace fn = ::gufo::ext::qwen::qwen4exp;
 using fn::ModelWeights;
 using fn::MtpWeights;
 using fn::NgramTable;

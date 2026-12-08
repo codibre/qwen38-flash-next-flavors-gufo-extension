@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "qwen38_flash_next_flavors",
   "version": "0.3.0",
-  "api_version": ">= 0.3.46",
+  "api_version": ">= 0.3.76",
   "entry": "qwen38_flash_next_flavors_register",
   "registration_target": "gufo_qwen38_flash_next_flavors",
   "depends": [

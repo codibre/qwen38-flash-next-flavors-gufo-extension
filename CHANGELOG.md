@@ -11,7 +11,7 @@ and the component cache produced non-finite logits until
 keep expert counts fresh so routing-map blanking cannot overflow*) merged —
 that fix ships in gufo v0.41.0, which is why 0.3.0 is released now.
 
-- Migrate to the **`qwen38_flash_next` host module** (extension API >= 0.3.46):
+- Migrate to the **`qwen38_flash_next` host module** (extension API >= 0.3.76):
   the extension is now a `WeightSource` plus Linear/LinearGroup stages over
   Gufo's shared Flash-Next runtime — Gufo owns passes, KV, MTP, vision and the
   cache ([`6328e9d`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/6328e9d),
@@ -25,6 +25,10 @@ that fix ships in gufo v0.41.0, which is why 0.3.0 is released now.
 - Env-gated NaN/launch probe **`GSQ_NAN`** for locating non-finite logits
   ([`c6b15ff`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/c6b15ff));
   inert unless the environment asks for it.
+- Adapt to the shared-engine namespaces (gufo-org/gufo#1628, first shipping in
+  v0.41.0): host model types are referenced as `gufo::models::qwen4exp::*`
+  through the flash_next forwarding headers; the runner factory remains under
+  `gufo::models::qwen38_flash_next`.
 - The module names `qwen38_flash_next` in `depends`, so it loads only into a
   Gufo with that in-tree extension built in.
 

@@ -10,9 +10,9 @@ namespace gufo::ext::gsq {
 namespace {
 
 using core::GgmlType;
-using models::qwen38_flash_next::HcMixer;
-using models::qwen38_flash_next::LayerWeights;
-using models::qwen38_flash_next::TensorRef;
+using models::qwen4exp::HcMixer;
+using models::qwen4exp::LayerWeights;
+using models::qwen4exp::TensorRef;
 
 
 /// The format table of the runtime's own binder, plus this module's flavor
@@ -263,7 +263,7 @@ struct Binder {
         }
         l.ple_conv1d.data = states->KeepHost(std::move(widened));
         l.ple_conv1d.type = GgmlType::kF32;
-        l.ple_conv1d.shard = models::qwen38_flash_next::kHostShard;
+        l.ple_conv1d.shard = models::qwen4exp::kHostShard;
         l.ple_conv1d.file_offset = 0;
       }
     }
