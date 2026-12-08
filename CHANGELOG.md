@@ -2,6 +2,32 @@
 
 Dates are when a version was tagged here, not when it was written.
 
+## 0.3.0 — 2026-12-08
+
+Host-module release. Tagged on 2026-11-24 and held back from publishing until
+the engine-side blocker cleared: flavor serving with MTP speculative decoding
+and the component cache produced non-finite logits until
+[gufo-org/gufo#1770](https://github.com/gufo-org/gufo/pull/1770) (*fix(qwen4exp):
+keep expert counts fresh so routing-map blanking cannot overflow*) merged —
+that fix ships in gufo v0.41.0, which is why 0.3.0 is released now.
+
+- Migrate to the **`qwen38_flash_next` host module** (extension API >= 0.3.46):
+  the extension is now a `WeightSource` plus Linear/LinearGroup stages over
+  Gufo's shared Flash-Next runtime — Gufo owns passes, KV, MTP, vision and the
+  cache ([`6328e9d`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/6328e9d),
+  [`e666829`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/e666829)).
+  The forked engine copy — drivers, runner, executor, MMQ kernels and the
+  vendored family code — is dropped.
+- Read flavor experts through the linear stages
+  ([`aed014f`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/aed014f)).
+- Serve catch-up passes over the last row alone
+  ([`82f33be`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/82f33be)).
+- Env-gated NaN/launch probe **`GSQ_NAN`** for locating non-finite logits
+  ([`c6b15ff`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/c6b15ff));
+  inert unless the environment asks for it.
+- The module names `qwen38_flash_next` in `depends`, so it loads only into a
+  Gufo with that in-tree extension built in.
+
 ## 0.2.0 — 2026-11-22
 
 First version submitted to [gufo-org/gufo-extension](https://github.com/gufo-org/gufo-extension).
