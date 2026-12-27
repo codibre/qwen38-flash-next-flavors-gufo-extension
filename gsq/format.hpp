@@ -1,11 +1,12 @@
 #ifndef GUFO_EXT_GSQ_FORMAT_HPP_
 #define GUFO_EXT_GSQ_FORMAT_HPP_
 
-// Storage geometry of the pruned ("flavor") quantizations. The Flash-Next
-// runtime sizes and binds the formats of its own checkpoints (weights.hpp);
-// these are the codebook formats of the pruned GGUFs, which only this
-// extension's binding, upload and routed WMMA kernels read. They match
-// ggml's block_iq*_s layouts byte for byte.
+// Storage geometry of the pruned ("flavor") quantizations and Q5_0. The
+// Flash-Next runtime sizes and binds the formats of its own checkpoints
+// (weights.hpp); these are the codebook formats of the pruned GGUFs, plus
+// Q5_0 (Orca's mixed Q4_K_M stores routed down projections in it), which only
+// this extension's binding, upload and routed WMMA kernels read. They match
+// ggml's block layouts byte for byte.
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,8 @@ struct FlavorFormat {
       return {256, 82};
     case core::GgmlType::kIQ4_XS:
       return {256, 136};
+    case core::GgmlType::kQ5_0:
+      return {32, 22};
     default:
       return {0, 0};
   }

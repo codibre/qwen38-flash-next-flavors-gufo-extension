@@ -2,9 +2,15 @@
 
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
 #include <deque>
 #include <initializer_list>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace gufo::ext::gsq {
 namespace {
@@ -14,6 +20,142 @@ using models::qwen4exp::HcMixer;
 using models::qwen4exp::LayerWeights;
 using models::qwen4exp::TensorRef;
 
+/// Encoded bytes of one row in `type`, using the extension geometry for
+/// types the runtime does not size (the flavor codebooks and Q5_0).
+[[nodiscard]] std::size_t SourceRowBytes(GgmlType type, std::uint64_t cols) {
+  const FlavorFormat f = FlavorFormatOf(type);
+  if (f.block != 0) {
+    return cols % f.block == 0
+               ? static_cast<std::size_t>(cols / f.block) * f.bytes
+               : 0;
+  }
+  TensorRef t;
+  t.type = type;
+  t.cols = cols;
+  return t.RowBytes();
+}
+
+/// Dequantizes `t`'s rows to Q8_0 blocks (what the runtime's dense and mixer
+/// kernels decode) on the host. Returns {} after setting `why` on a format
+/// the dequantizer does not read.
+[[nodiscard]] std::vector<std::uint8_t> RowsAsQ8_0(const TensorRef& t,
+                                                   std::string* why) {
+  constexpr std::size_t kBlock = 32;
+  constexpr std::size_t kBlockBytes = 34;
+  if (t.cols % kBlock != 0) {
+    *why = "tensor " + std::string(t.name) +
+           " has a width that is not a whole Q8_0 block";
+    return {};
+  }
+  const std::size_t src_row_bytes = SourceRowBytes(t.type, t.cols);
+  if (src_row_bytes == 0) {
+    *why = "tensor " + std::string(t.name) + " has an unsupported format " +
+           std::string(core::ToString(t.type));
+    return {};
+  }
+  const std::size_t rows = static_cast<std::size_t>(t.rows) * t.experts;
+  const std::size_t blocks = t.cols / kBlock;
+  std::vector<std::uint8_t> out(rows * blocks * kBlockBytes);
+  const auto* src = static_cast<const std::uint8_t*>(t.data);
+  std::atomic<bool> failed{false};
+  const auto work = [&](std::size_t first, std::size_t last) {
+    std::vector<float> values(t.cols);
+    for (std::size_t r = first;
+         r < last && !failed.load(std::memory_order_relaxed); ++r) {
+      if (!::gufo::quant::DequantizeRow(t.type, src + r * src_row_bytes,
+                                        values.data(), t.cols)) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      std::uint8_t* dst = out.data() + r * blocks * kBlockBytes;
+      for (std::size_t b = 0; b < blocks; ++b) {
+        const float* x = values.data() + b * kBlock;
+        float amax = 0.0F;
+        for (std::size_t j = 0; j < kBlock; ++j) {
+          amax = std::max(amax, std::fabs(x[j]));
+        }
+        const float scale = amax / 127.0F;
+        const float inverse = scale != 0.0F ? 1.0F / scale : 0.0F;
+        std::uint8_t* o = dst + b * kBlockBytes;
+        const auto half = static_cast<_Float16>(scale);
+        std::memcpy(o, &half, 2);
+        auto* qs = reinterpret_cast<std::int8_t*>(o + 2);
+        for (std::size_t j = 0; j < kBlock; ++j) {
+          const long q = std::lround(x[j] * inverse);
+          qs[j] = static_cast<std::int8_t>(std::clamp<long>(q, -127, 127));
+        }
+      }
+    }
+  };
+  const std::size_t workers = std::min<std::size_t>(
+      rows, std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 32));
+  if (workers <= 1) {
+    work(0, rows);
+  } else {
+    const std::size_t chunk = (rows + workers - 1) / workers;
+    std::vector<std::thread> threads;
+    for (std::size_t first = chunk; first < rows; first += chunk) {
+      threads.emplace_back(work, first, std::min(rows, first + chunk));
+    }
+    work(0, std::min(rows, chunk));
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  }
+  if (failed.load()) {
+    *why = "tensor " + std::string(t.name) + " has an unsupported format " +
+           std::string(core::ToString(t.type));
+    return {};
+  }
+  return out;
+}
+
+/// Dequantizes `t`'s rows to F32 on the host (the narrow hyper-connection
+/// inject projection, which the runtime's mixer kernels read as F32).
+[[nodiscard]] std::vector<std::uint8_t> RowsAsF32(const TensorRef& t,
+                                                  std::string* why) {
+  const std::size_t src_row_bytes = SourceRowBytes(t.type, t.cols);
+  if (src_row_bytes == 0) {
+    *why = "tensor " + std::string(t.name) + " has an unsupported format " +
+           std::string(core::ToString(t.type));
+    return {};
+  }
+  const std::size_t rows = static_cast<std::size_t>(t.rows) * t.experts;
+  std::vector<std::uint8_t> out(rows * t.cols * sizeof(float));
+  const auto* src = static_cast<const std::uint8_t*>(t.data);
+  auto* dst = reinterpret_cast<float*>(out.data());
+  std::atomic<bool> failed{false};
+  const auto work = [&](std::size_t first, std::size_t last) {
+    for (std::size_t r = first;
+         r < last && !failed.load(std::memory_order_relaxed); ++r) {
+      if (!::gufo::quant::DequantizeRow(t.type, src + r * src_row_bytes,
+                                        dst + r * t.cols, t.cols)) {
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+  };
+  const std::size_t workers = std::min<std::size_t>(
+      rows, std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 32));
+  if (workers <= 1) {
+    work(0, rows);
+  } else {
+    const std::size_t chunk = (rows + workers - 1) / workers;
+    std::vector<std::thread> threads;
+    for (std::size_t first = chunk; first < rows; first += chunk) {
+      threads.emplace_back(work, first, std::min(rows, first + chunk));
+    }
+    work(0, std::min(rows, chunk));
+    for (auto& thread : threads) {
+      thread.join();
+    }
+  }
+  if (failed.load()) {
+    *why = "tensor " + std::string(t.name) + " has an unsupported format " +
+           std::string(core::ToString(t.type));
+    return {};
+  }
+  return out;
+}
 
 /// The format table of the runtime's own binder, plus this module's flavor
 /// geometry for the types it does not size.
@@ -112,19 +254,80 @@ struct Binder {
     return t;
   }
 
+  /// Rewrites a Q4_K/Q5_0 dense projection to a host Q8_0 copy the runtime
+  /// uploads and decodes natively.
+  bool ConvertToQ8(TensorRef& t) {
+    if (!ok || t.empty()) {
+      return ok;
+    }
+    if (t.type != GgmlType::kQ4_K && t.type != GgmlType::kQ5_0) {
+      return true;
+    }
+    std::string why;
+    std::vector<std::uint8_t> bytes = RowsAsQ8_0(t, &why);
+    if (bytes.empty()) {
+      Fail(why);
+      return false;
+    }
+    t.data = states->KeepHost(std::move(bytes));
+    t.type = GgmlType::kQ8_0;
+    t.shard = models::qwen4exp::kHostShard;
+    t.file_offset = 0;
+    return true;
+  }
+
+  /// Rewrites a Q4_K/Q5_0 hyper-connection inject to a host F32 copy.
+  bool ConvertToF32(TensorRef& t) {
+    if (!ok || t.empty()) {
+      return ok;
+    }
+    if (t.type != GgmlType::kQ4_K && t.type != GgmlType::kQ5_0) {
+      return true;
+    }
+    std::string why;
+    std::vector<std::uint8_t> bytes = RowsAsF32(t, &why);
+    if (bytes.empty()) {
+      Fail(why);
+      return false;
+    }
+    t.data = states->KeepHost(std::move(bytes));
+    t.type = GgmlType::kF32;
+    t.shard = models::qwen4exp::kHostShard;
+    t.file_offset = 0;
+    return true;
+  }
+
+  /// Binds a dense single-expert projection: the runtime's dense formats
+  /// plus Q4_K/Q5_0, the latter converted to a host Q8_0 copy.
+  TensorRef DenseGet(const std::string& name, std::uint64_t cols,
+                     std::uint64_t rows, bool required = true) {
+    TensorRef t = Get(name, cols, rows, 1,
+                      {GgmlType::kQ8_0, GgmlType::kQ4_K, GgmlType::kQ5_0,
+                       GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kF16,
+                       GgmlType::kF32},
+                      required);
+    ConvertToQ8(t);
+    return t;
+  }
+
   HcMixer Mixer(const std::string& prefix, const Config& c, bool with_inject) {
     HcMixer m;
     const std::uint64_t hc_dim = c.HcDim();
     m.norm = Get(prefix + "_norm.weight", hc_dim, 1, 1, {GgmlType::kF32});
-    m.down =
-        Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
-    m.up =
-        Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1,
-            {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32});
+    const auto mixer_types = {GgmlType::kQ8_0, GgmlType::kQ4_K,
+                              GgmlType::kQ5_0, GgmlType::kQ5_K,
+                              GgmlType::kQ6_K, GgmlType::kBF16,
+                              GgmlType::kF16,  GgmlType::kF32};
+    m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1,
+                 mixer_types);
+    ConvertToQ8(m.down);
+    m.up = Get(prefix + "_up.weight", c.hc_low_rank, hc_dim, 1, mixer_types);
+    ConvertToQ8(m.up);
     if (with_inject) {
       m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ4_K,
+                      GgmlType::kQ5_0, GgmlType::kBF16});
+      ConvertToF32(m.inject);
     }
     return m;
   }
@@ -138,22 +341,22 @@ struct Binder {
     const std::uint64_t hidden = c.hidden_size;
     l.ffn_gate_exps = Get(p + "ffn_gate_exps.weight", hidden, c.expert_ff,
                           c.num_experts,
-                          {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                           GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kIQ4_NL,
-                           GgmlType::kIQ3_S, GgmlType::kIQ2_S,
-                           GgmlType::kIQ4_XS});
+                          {GgmlType::kQ4_K, GgmlType::kQ5_0, GgmlType::kQ5_K,
+                           GgmlType::kQ6_K, GgmlType::kQ5_1, GgmlType::kQ8_0,
+                           GgmlType::kIQ4_NL, GgmlType::kIQ3_S,
+                           GgmlType::kIQ2_S, GgmlType::kIQ4_XS});
     l.ffn_up_exps = Get(p + "ffn_up_exps.weight", hidden, c.expert_ff,
                         c.num_experts,
-                        {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                         GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kIQ4_NL,
-                         GgmlType::kIQ3_S, GgmlType::kIQ2_S,
+                        {GgmlType::kQ4_K, GgmlType::kQ5_0, GgmlType::kQ5_K,
+                         GgmlType::kQ6_K, GgmlType::kQ5_1, GgmlType::kQ8_0,
+                         GgmlType::kIQ4_NL, GgmlType::kIQ3_S, GgmlType::kIQ2_S,
                          GgmlType::kIQ4_XS});
     l.ffn_down_exps = Get(p + "ffn_down_exps.weight", c.expert_ff, hidden,
                           c.num_experts,
-                          {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                           GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kIQ4_NL,
-                           GgmlType::kIQ3_S, GgmlType::kIQ2_S,
-                           GgmlType::kIQ4_XS});
+                          {GgmlType::kQ4_K, GgmlType::kQ5_0, GgmlType::kQ5_K,
+                           GgmlType::kQ6_K, GgmlType::kQ5_1, GgmlType::kQ8_0,
+                           GgmlType::kIQ4_NL, GgmlType::kIQ3_S,
+                           GgmlType::kIQ2_S, GgmlType::kIQ4_XS});
     if (ok) {
       RouteFlavorExperts(l);
     }
@@ -194,44 +397,46 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kBF16, GgmlType::kF16,
-                        GgmlType::kF32};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);
 
     if (linear) {
-      l.ssm_qkv =
-          Get(p + "attn_qkv.weight", hidden, c.SsmConvChannels(), 1, dense);
+      l.ssm_qkv = DenseGet(p + "attn_qkv.weight", hidden,
+                           c.SsmConvChannels());
       l.ssm_gate =
-          Get(p + "attn_gate.weight", hidden, c.SsmValueDim(), 1, dense);
+          DenseGet(p + "attn_gate.weight", hidden, c.SsmValueDim());
       l.ssm_conv1d = Get(p + "ssm_conv1d.weight", c.ssm_conv_kernel,
                          c.SsmConvChannels(), 1, {GgmlType::kF32});
+      const auto gate_types = {GgmlType::kF32, GgmlType::kBF16,
+                               GgmlType::kQ8_0, GgmlType::kQ4_K,
+                               GgmlType::kQ5_0};
       l.ssm_alpha = Get(p + "ssm_alpha.weight", hidden, c.ssm_num_v_heads, 1,
-                        {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+                        gate_types);
+      ConvertToQ8(l.ssm_alpha);
       l.ssm_beta = Get(p + "ssm_beta.weight", hidden, c.ssm_num_v_heads, 1,
-                       {GgmlType::kF32, GgmlType::kBF16, GgmlType::kQ8_0});
+                       gate_types);
+      ConvertToQ8(l.ssm_beta);
       l.ssm_dt =
           Get(p + "ssm_dt.bias", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_a = Get(p + "ssm_a", c.ssm_num_v_heads, 1, 1, {GgmlType::kF32});
       l.ssm_norm =
           Get(p + "ssm_norm.weight", c.ssm_head_dim, 1, 1, {GgmlType::kF32});
-      l.ssm_out = Get(p + "ssm_out.weight", c.SsmValueDim(), hidden, 1, dense);
+      l.ssm_out = DenseGet(p + "ssm_out.weight", c.SsmValueDim(), hidden);
     } else {
-      l.attn_q =
-          Get(p + "attn_q.weight", hidden, 2 * c.AttentionQDim(), 1, dense);
-      l.attn_k = Get(p + "attn_k.weight", hidden, c.AttentionKvDim(), 1, dense);
-      l.attn_v = Get(p + "attn_v.weight", hidden, c.AttentionKvDim(), 1, dense);
+      l.attn_q = DenseGet(p + "attn_q.weight", hidden, 2 * c.AttentionQDim());
+      l.attn_k = DenseGet(p + "attn_k.weight", hidden, c.AttentionKvDim());
+      l.attn_v = DenseGet(p + "attn_v.weight", hidden, c.AttentionKvDim());
       l.attn_out =
-          Get(p + "attn_output.weight", c.AttentionQDim(), hidden, 1, dense);
+          DenseGet(p + "attn_output.weight", c.AttentionQDim(), hidden);
       l.attn_q_norm =
           Get(p + "attn_q_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
       l.attn_k_norm =
           Get(p + "attn_k_norm.weight", c.head_dim, 1, 1, {GgmlType::kF32});
-      l.indexer_q = Get(p + "indexer.q_proj.weight", hidden,
-                        c.indexer_heads * c.indexer_head_dim, 1, dense);
-      l.indexer_k = Get(p + "indexer.k_proj.weight", hidden, c.indexer_head_dim,
-                        1, dense);
+      l.indexer_q = DenseGet(p + "indexer.q_proj.weight", hidden,
+                             c.indexer_heads * c.indexer_head_dim);
+      l.indexer_k =
+          DenseGet(p + "indexer.k_proj.weight", hidden, c.indexer_head_dim);
       l.indexer_q_norm = Get(p + "indexer.q_norm.weight", c.indexer_head_dim, 1,
                              1, {GgmlType::kF32});
       l.indexer_k_norm = Get(p + "indexer.k_norm.weight", c.indexer_head_dim, 1,
@@ -240,8 +445,8 @@ struct Binder {
 
     if (ple) {
       const std::uint64_t ple_dim = c.PleEmbeddingDim();
-      l.ple_key = Get(p + "ple_key.weight", ple_dim, hc_dim, 1, dense);
-      l.ple_value = Get(p + "ple_value.weight", ple_dim, hidden, 1, dense);
+      l.ple_key = DenseGet(p + "ple_key.weight", ple_dim, hc_dim);
+      l.ple_value = DenseGet(p + "ple_value.weight", ple_dim, hidden);
       l.ple_norm_key =
           Get(p + "ple_norm_key.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.ple_norm_query =
@@ -274,11 +479,11 @@ struct Binder {
     l.shexp_gate_inp =
         Get(p + "ffn_gate_inp_shexp.weight", hidden, 1, 1, {GgmlType::kF32});
     l.shexp_gate =
-        Get(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
+        DenseGet(p + "ffn_gate_shexp.weight", hidden, c.shared_expert_ff);
     l.shexp_up =
-        Get(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff, 1, dense);
+        DenseGet(p + "ffn_up_shexp.weight", hidden, c.shared_expert_ff);
     l.shexp_down =
-        Get(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden, 1, dense);
+        DenseGet(p + "ffn_down_shexp.weight", c.shared_expert_ff, hidden);
 
     if (nextn) {
       l.nextn_enorm =
@@ -286,7 +491,7 @@ struct Binder {
       l.nextn_hnorm =
           Get(p + "nextn.hnorm.weight", hc_dim, 1, 1, {GgmlType::kF32});
       l.nextn_eh_proj =
-          Get(p + "nextn.eh_proj.weight", 2 * hidden, hidden, 1, dense);
+          DenseGet(p + "nextn.eh_proj.weight", 2 * hidden, hidden);
       l.nextn_head = Mixer(p + "nextn.hc_head", c, false);
     }
     return l;
@@ -298,6 +503,7 @@ struct Binder {
 struct FlavorStates::Impl {
   std::deque<FlavorState> states;
   std::deque<std::vector<float>> host_buffers;
+  std::deque<std::vector<std::uint8_t>> host_bytes;
 };
 
 FlavorStates::FlavorStates() = default;
@@ -313,8 +519,27 @@ const FlavorState* FlavorStates::Add(core::GgmlType type) {
 }
 
 std::uint8_t* FlavorStates::KeepHost(std::vector<float> values) {
+  if (impl_ == nullptr) {
+    impl_ = std::make_unique<Impl>();
+  }
   impl_->host_buffers.push_back(std::move(values));
   return reinterpret_cast<std::uint8_t*>(impl_->host_buffers.back().data());
+}
+
+std::uint8_t* FlavorStates::KeepHost(std::vector<std::uint8_t> bytes) {
+  if (impl_ == nullptr) {
+    impl_ = std::make_unique<Impl>();
+  }
+  impl_->host_bytes.push_back(std::move(bytes));
+  return impl_->host_bytes.back().data();
+}
+
+void FlavorStates::ReleaseHost() {
+  if (impl_ == nullptr) {
+    return;
+  }
+  impl_->host_buffers.clear();
+  impl_->host_bytes.clear();
 }
 
 void FlavorStates::Clear() { impl_.reset(); }
@@ -329,8 +554,6 @@ bool BindGsqTrunk(const core::GgufReader& reader, ModelWeights* weights,
   ModelWeights w;
   w.config = *config;
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
@@ -342,16 +565,17 @@ bool BindGsqTrunk(const core::GgufReader& reader, ModelWeights* weights,
     w.config.vocab_size = static_cast<std::uint32_t>(info->dimensions[1]);
   }
   w.token_embd =
-      b.Get("token_embd.weight", c.hidden_size, c.vocab_size, 1, dense);
+      b.DenseGet("token_embd.weight", c.hidden_size, c.vocab_size);
   w.output =
-      b.Get("output.weight", c.hidden_size, c.vocab_size, 1, dense, false);
+      b.DenseGet("output.weight", c.hidden_size, c.vocab_size, false);
   if (w.output.empty()) {
     w.output = w.token_embd;
   }
   w.hc_head = b.Mixer("output_hc", c, false);
   if (c.ple_layer >= 0) {
-    // The table may be Q5_1 (flavor checkpoints) as well as the runtime's
-    // own formats; its rows reach the device only through NgramTable.
+    // The table may be Q5_1 (flavor checkpoints) or Q5_0 (Orca) as well as
+    // the runtime's own formats; its rows reach the device only through
+    // NgramTable.
     const auto* info = reader.FindTensor("per_layer_token_embd.weight");
     const std::uint64_t rows = info != nullptr && info->dimensions.size() == 2
                                    ? info->dimensions[1]
@@ -362,7 +586,7 @@ bool BindGsqTrunk(const core::GgufReader& reader, ModelWeights* weights,
       w.ple_table =
           b.Get("per_layer_token_embd.weight", c.ple_head_dim, rows, 1,
                 {GgmlType::kIQ4_NL, GgmlType::kQ8_0, GgmlType::kBF16,
-                 GgmlType::kQ5_1});
+                 GgmlType::kQ5_0, GgmlType::kQ5_1});
     }
   }
   w.layers.reserve(c.num_layers);

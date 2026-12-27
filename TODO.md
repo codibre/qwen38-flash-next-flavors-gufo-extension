@@ -23,6 +23,15 @@ No core patch, no gufo fork, no `GUFO_REF`. Everything below was produced by
       an 11.5K-token answer, MTP 25/28. Needs the Q5_1 table decode.
 - [x] Serves **Swift 1.5 `IQ3_S`** (512 experts): contributor's box, numbers
       and probes in [SWIFT-1.5.md](SWIFT-1.5.md).
+- [x] Serves **Orca Q4_K_M** (`orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF`,
+      512 experts, 3 shards, Q5_0 PLE table): loads through the extension on a
+      clean Gufo host (extension API 0.3.133, no core Q5_0 patch); a greedy
+      smoke prompt passed, and the shared-Q8 MTP and DFlash2 draft files load
+      and reproduce the same greedy output (draft acceptance not yet measured).
+      The module also builds and installs against Gufo v0.45.0 (API 0.3.138);
+      its runtime smoke and benchmarks are pending. Q5_0 routed down experts
+      run in the flavor WMMA kernel; Q4_K/Q5_0 dense and mixer weights are
+      converted to Q8_0/F32 at bind time.
 - [x] Header pre-flight of every ISTA tier over HTTP Range, no weight
       downloads: [docs/FLAVORS.md](docs/FLAVORS.md).
 - [x] Differential gate for the Q2_0 perm-table rewrite (byte-identical over
@@ -43,8 +52,9 @@ No core patch, no gufo fork, no `GUFO_REF`. Everything below was produced by
       geometry; nobody has pointed a slot at it).
 - [ ] Missing `FormatOf` geometries, in the order that unlocks the most
       flavors: `IQ2_XS` + `IQ2_XXS` (unlocks the `IQ3_XXS` tier and most of
-      `IQ2_XS`), then `IQ1_M`, then the dense-side `Q3_K`/`Q4_0`/`Q5_0` the
-      `Q2_0` tier needs. All six exist in the ds41 extension's `mmq` dispatch.
+      `IQ2_XS`), then `IQ1_M`, then the dense-side `Q3_K`/`Q4_0` the
+      `Q2_0` tier needs. Q5_0 (dense, mixer, PLE and routed experts) is now
+      covered by the Orca Q4_K_M support.
 - [ ] Resolve `ISTA-DASLab/Qwen3.8-Flash-Next-P48NVFP4-MoESQ`: its HF tree
       returned no `.gguf`, so it is neither supported nor ruled out.
 - [ ] Windows packaging (upstream model supports the platform; vendored Linux

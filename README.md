@@ -44,13 +44,14 @@ with the GGUF file names when an artifact does not load.
 | [ISTA GSQ-RCO Coder](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) `IQ1_M` | 256 | 29.6 GiB | `IQ4_NL`, 28.8 GiB | 256-expert | Yes |
 | [AtomicChat AD-4.27bpw-Q4_K_M-M64](https://huggingface.co/AtomicChat/Qwen3.8-Flash-Next-GGUF) | 512 | 56.1 GiB (3 shards) | `Q5_1`, 38.4 GiB | shared `Q8_0` | Yes |
 | [Swift 1.5 GSQ-RCO](https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF) `IQ3_S` | 512 | 54.9 GiB (2 shards) | `IQ4_NL`, 28.8 GiB | shared `Q8_0` | Yes |
+| [Orca Qwen3.8-Flash-Next Uncensored](https://huggingface.co/orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF) `Q4_K_M` | 512 | 111.0 GiB on disk, 80.0 GiB uploaded (3 shards) | `Q5_0`, 35.2 GB | shared `Q8_0` | Yes |
 
 The Coder row is served here from [Abiray's abliterated re-host](https://huggingface.co/Abiray/Qwen3.8-Flash-Next-Orca-Abliterated-GSQ-RCO-Coder-GGUF)
 of the same recipe, with the ablation baked into the weights. Resident weights exclude
 the n-gram table, which stays on disk; Swift's is declared inside shard 1 rather than
 in a trailing shard of its own.
 
-What the three were checked with, beyond loading and throughput:
+What the original three were checked with, beyond loading and throughput:
 
 | Capability | Coder `IQ1_M` | AtomicChat `AD-4.27` | Swift 1.5 `IQ3_S` |
 | --- | :---: | :---: | :---: |
@@ -61,6 +62,10 @@ What the three were checked with, beyond loading and throughput:
 | Concurrent sessions | 1 | 1 | 4, serialised |
 | Image input (`--mmproj`) | not tested | not tested | not tested |
 
+Orca `Q4_K_M` has so far been smoke-tested on a greedy prompt, with the shared
+`Q8_0` MTP head and the DFlash2 drafter loading and reproducing that output;
+reasoning, retrieval, tool calls and image input are not tested yet.
+
 ### Not supported yet
 
 Four ISTA tiers and one quantization line do not load, and this repository says so
@@ -70,8 +75,9 @@ header-by-header pre-flight for each; in short:
 - `IQ3_S` of the base GSQ-RCO line: **every stored type has geometry and the binder
   takes it**, but it has not been served here, so it is not claimed.
 - `IQ3_XXS`, `IQ2_XS` and the `Q2_0` tier: stored types with no `FormatOf` geometry in
-  this extension — `IQ2_XXS`, `IQ2_XS`, `IQ1_M`, `Q3_K`, `Q4_0`, `Q5_0`. Porting them
-  is the next open work and has not been started.
+  this extension — `IQ2_XXS`, `IQ2_XS`, `IQ1_M`, `Q3_K`, `Q4_0`. Porting them
+  is the next open work and has not been started. (`Q5_0` was added for Orca
+  `Q4_K_M`; the remaining dense-side `Q3_K`/`Q4_0` types are still missing.)
 - `P48NVFP4-MoESQ`: its Hugging Face tree publishes no `.gguf`, so nothing was read.
 
 ## Quick start
@@ -160,17 +166,19 @@ Flash-Next keeps a `per_layer_token_embd.weight` table of `[160, 320001536]` ele
 costs no model memory.
 
 Its type is what a flavor has to get right. Row bytes must satisfy
-`rows × row_bytes == table payload`, and only three types have a decoder:
+`rows × row_bytes == table payload`, and only four types have a decoder:
 
 | Type | Bytes/row | Payload | Shipped by |
 | --- | ---: | ---: | --- |
 | `IQ4_NL` | 90 | 28.80 GB | every ISTA GSQ-RCO tier, and Swift 1.5 |
 | `Q5_1` | 120 | 38.40 GB | AtomicChat AD builds |
+| `Q5_0` | 110 | 35.20 GB | Orca Q4_K_M |
 | `Q8_0` | 170 | 54.40 GB | not published by anyone here |
 
 `Q5_1` support is recent
 ([`0e5ef6d`](https://github.com/codibre/qwen38-flash-next-flavors-gufo-extension/commit/0e5ef6d));
-before it, AtomicChat's table was rejected at bind time.
+before it, AtomicChat's table was rejected at bind time. `Q5_0` was added with
+Orca Q4_K_M support (0.4.0).
 
 ## Drafts pair by expert count
 
@@ -180,7 +188,7 @@ A draft whose `expert_count` differs from the base is rejected by design
 | Base | Draft |
 | --- | --- |
 | 256-expert GSQ-RCO Coder | [`Davidmg0815/Qwen3.8-Flash-Next-MTP-256exp-GGUF`](https://huggingface.co/Davidmg0815/Qwen3.8-Flash-Next-MTP-256exp-GGUF) `mtp-...-256exp-Q8_0.gguf`, 2.7 GiB |
-| 512-expert builds (AtomicChat, Swift, ISTA base tiers) | [`unsloth/Qwen3.8-Flash-Next-GGUF`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.6 GiB |
+| 512-expert builds (AtomicChat, Orca, Swift, ISTA base tiers) | [`unsloth/Qwen3.8-Flash-Next-GGUF`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) `MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`, 2.6 GiB |
 
 ## Troubleshooting
 
@@ -195,7 +203,7 @@ A draft whose `expert_count` differs from the base is rejected by design
 ## Known limitations
 
 - **Three ISTA tiers will not load**, for want of `FormatOf` geometry on
-  `IQ2_XXS`, `IQ2_XS`, `IQ1_M`, `Q3_K`, `Q4_0`, `Q5_0`. Nothing has been ported yet.
+  `IQ2_XXS`, `IQ2_XS`, `IQ1_M`, `Q3_K`, `Q4_0`. Nothing has been ported yet.
 - `moe_intermediate_size = 640` blocks every quantization whose super-block is 256
   elements from the routed down-projections, so a flavor's *name* describes its gate/up
   experts and never its down experts.
@@ -219,7 +227,7 @@ A draft whose `expert_count` differs from the base is rejected by design
 - [TODO.md](TODO.md): honest verification status, including what is not green.
 - [CHANGELOG.md](CHANGELOG.md): changes by version.
 - `tools/bench/`: slot baseline, peak probe, routed decode bench, kernel A/B.
-- `tools/tests/`: differential kernel gate, negative control, bounded GGUF reader probe.
+- `tools/tests/`: differential kernel gates (including `q5_0_wmma.sh`), negative control, bounded GGUF reader probe.
 
 ## License and provenance
 

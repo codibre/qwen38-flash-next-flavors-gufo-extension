@@ -38,8 +38,9 @@ Two storage constraints bite regardless of config:
   (51,200,245,760 elements, 41% of the artifact) and lives in its own trailing
   shard with its own GGUF header. `NgramTable::Open` accepts
   **IQ4_NL (18 B/32 el → 90 B/row), Q8_0 (34 → 170 B/row), Q5_1 (24 → 120
-  B/row)** and BF16. Row bytes × rows must equal the shard, so a flavor that
-  picks another type for this tensor is rejected before anything runs.
+  B/row), Q5_0 (22 → 110 B/row)** and BF16. Row bytes × rows must equal the
+  shard, so a flavor that picks another type for this tensor is rejected
+  before anything runs.
 - **`moe_intermediate_size = 640`.** k-quants and i-quants with a 256-element
   super-block need the row divisible by 256, so `ffn_down_exps` rows of 640
   cannot be Q4_K/Q5_K/IQ4_XS-sized. Publishers fall back to IQ4_NL/Q8_0 there;
@@ -69,6 +70,7 @@ any `!!` REJECT on tensor types (a type the binder will not take), and whether
 | ISTA-DASLab `GSQ-RCO-GGUF/IQ2_XS` | 512 | IQ4_NL, 28.80 GB | 39.22 GB | **will not load**: `IQ2_XXS` ×22 (4.76 GB) and `IQ1_M` ×6 (1.10 GB) |
 | ISTA-DASLab `GSQ-RCO-GGUF/Q2_0` | 512 | IQ4_NL, 28.80 GB | 37.57 GB | **will not load**: legacy k/quants on the *dense* side — `Q3_K` ×91 (0.73 GB, including `token_embd.weight [2560, 248320]`), `Q4_0` ×16, `Q5_0` ×7 |
 | AtomicChat `AD-4.27bpw-Q4_K_M-M64` | **512** | **Q5_1**, 38.40 GB | 44.87 + 11.26 GB | **loads and serves** after the Q5_1 table support (`0e5ef6d`); 3 shards, joined by core |
+| Orca `Qwen3.8-Flash-Next-Uncensored-GGUF/Q4_K_M` | 512 | **Q5_0**, 35.20 GB | 119.15 GB (3 shards) | **loads and serves** (0.4.0): Q5_0 PLE table, Q4_K/Q5_0 dense/mixer weights converted at bind, routed down experts 24×Q5_0 + 24×Q8_0 |
 | ukisai `Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S` | 512 | IQ4_NL, 28.80 GB | 44.89 + 38.84 GB | **loads and serves** (contributor, [SWIFT-1.5.md](SWIFT-1.5.md)); needed the two reader encodings fixed in PR #1 — `bool` metadata arrays, and a `u16` `split.count` where the Coder files use `u64` |
 | ISTA-DASLab `P48NVFP4-MoESQ` | ? | ? | — | HF tree returned no `.gguf`; unresolved, needs a look before any claim |
 
@@ -82,12 +84,12 @@ them is the storage type of ordinary weights. Missing `FormatOf` geometries,
 union of the three blocked flavors:
 
 ```
-IQ2_XXS   IQ2_XS   IQ1_M   Q3_K   Q4_0   Q5_0
+IQ2_XXS   IQ2_XS   IQ1_M   Q3_K   Q4_0
 ```
 
-All six exist in the ds41 extension's `mmq` dispatch, which is where a port
-would start. `IQ3_S` is the one flavor that needs nothing: it is `heretic`'s
-routing recipe at 512 experts.
+They exist in the ds41 extension's `mmq` dispatch, which is where a port
+would start. `Q5_0` is now supported (Orca Q4_K_M, 0.4.0). `IQ3_S` is the one
+flavor that needs nothing: it is `heretic`'s routing recipe at 512 experts.
 
 AtomicChat and `heretic` agree on **36 of 37 `qwen4exp` keys**; the only
 difference is `expert_count` (512 vs 256), which the gate allows — and the four
@@ -112,6 +114,22 @@ fewer/larger experts for a wider top-k.
 - Draft pairing: `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf` is `expert_count
   512` at `blk.48`, i.e. built for this shape. The 256-expert GSQ drafter is
   not interchangeable.
+
+### Orca Q4_K_M specifics
+
+- Three shards, 119.15 GB: `output.weight` Q6_K and the 35.2 GB `Q5_0` n-gram
+  table (110 B/row × 320,001,536 rows) sit in shard 1; the remaining dense and
+  expert tensors follow.
+- Routed experts: gate/up `Q4_K` ×48, down `Q5_0` ×24 + `Q8_0` ×24. The Q5_0
+  down layers take the flavor WMMA route with all three projections; the Q8_0
+  down layers stay on the in-tree route.
+- Dense/mixer storage: `Q4_K` for `token_embd`, most attention/SSM/shared
+  expert projections, `ple_key`/`ple_value`, mixer down/up and inject;
+  `Q6_K` for `output` and some `attn_qkv`/`attn_k`/`attn_v`/`hc_ffn_down`;
+  `Q5_0` for the mixer `up` projections; BF16 for the indexer.
+- Drafts: the shared Unsloth Q8_0 MTP head and the incoai DFlash2 Q4_K_M
+  drafter both load; the repository's own `MTP-draft.gguf` does not (its
+  `attention.compress_ratios` is all zeros, which `Config::FromGguf` rejects).
 
 ## Naming note
 

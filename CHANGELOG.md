@@ -2,6 +2,21 @@
 
 Dates are when a version was tagged here, not when it was written.
 
+## 0.4.0 — 2026-12-26
+
+Orca Q4_K_M support.
+
+- Accept **Orca Q4_K_M** (`orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF`):
+  routed down projections in Q5_0, dense projections and hyper-connection
+  mixers in Q4_K/Q5_0/Q6_K, and a Q5_0 `per_layer_token_embd.weight` table.
+  The provider probe claims any Flash-Next container with Q5_0 storage (the
+  in-tree provider rejects it); dense and mixer payloads are converted to
+  Q8_0/F32 host copies at bind time and released once upload finishes.
+- Routed Q5_0 experts run in the flavor WMMA kernel: each 22-byte block is
+  staged as a 24-byte Q5_1-shaped block with `m = -16 * d`, so the compute
+  path is shared with Q5_1. `tools/tests/q5_0_wmma.sh` checks that it is
+  bit-identical to Q5_1 and close to a CPU reference across projection shapes.
+
 ## 0.3.0 — 2026-12-08
 
 Host-module release. Tagged on 2026-11-24 and held back from publishing until

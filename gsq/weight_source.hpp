@@ -1,13 +1,14 @@
 #ifndef GUFO_EXT_GSQ_WEIGHT_SOURCE_HPP_
 #define GUFO_EXT_GSQ_WEIGHT_SOURCE_HPP_
 
-// The flavor weight source: a pruned ("GSQ") GGUF opened through the
-// runtime's container services with `allow_unsized_tensors`, so the reader
-// admits the flavor tensor types instead of sizing them; bound by
-// gsq/binder; and uploaded with the runtime's region copy. Two hooks carry
-// what the runtime's own source cannot serve: a Q5_1 PLE table reaches
-// NgramTable through a row decoder (OpenEncoded), and the expert trio of a
-// flavor checkpoint lands verbatim as blocks with its FlavorState attached.
+// The flavor weight source: a pruned ("GSQ") or mixed Q4_K/Q5_0 (Orca)
+// GGUF opened through the runtime's container services with
+// `allow_unsized_tensors`, so the reader admits the flavor tensor types
+// instead of sizing them; bound by gsq/binder; and uploaded with the
+// runtime's region copy. Two hooks carry what the runtime's own source
+// cannot serve: a Q5_1/Q5_0 PLE table reaches NgramTable through a row
+// decoder (OpenEncoded), and the expert trio of a flavor checkpoint lands
+// verbatim as blocks with its FlavorState attached.
 
 #include <cstdint>
 #include <memory>
@@ -36,8 +37,9 @@ using fn::UploadHint;
     const std::string& path, std::string* error);
 
 /// True when `path` is a Flash-Next GGUF whose routed experts use the
-/// flavor codebook quantizations (or a PLE table the runtime does not
-/// decode), i.e. a checkpoint only this extension can serve.
+/// flavor codebook quantizations or Q5_0, or whose PLE table is Q5_1/Q5_0 —
+/// storage the runtime does not bind, i.e. a checkpoint only this extension
+/// can serve.
 [[nodiscard]] bool IsFlavorArtifact(const std::string& path,
                                     std::string* error);
 
@@ -64,6 +66,8 @@ public:
 
   fn::Tensor Upload(const TensorRef& tensor, const UploadHint& hint,
                     UploadContext& upload) override;
+
+  void UploadDone(bool measuring) override;
 
   [[nodiscard]] std::string Identity() const override;
 

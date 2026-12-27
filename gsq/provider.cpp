@@ -1,8 +1,8 @@
-// The flavor provider: serves pruned ("GSQ") Flash-Next checkpoints through
-// the host runner with the flavor weight source and stages. The GGUF probe
-// recognizes flavor codebook expert tensors and Q5_1 PLE tables — storage
-// core cannot size, so the provider declares accepts_unsized_tensors and
-// opens those files itself.
+// The flavor provider: serves pruned ("GSQ") Flash-Next checkpoints and
+// mixed Q4_K/Q5_0 builds (Orca) through the host runner with the flavor
+// weight source and stages. The GGUF probe recognizes flavor codebook expert
+// tensors, Q5_0 storage and Q5_1 PLE tables — storage core cannot size, so
+// the provider declares accepts_unsized_tensors and opens those files itself.
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -24,9 +24,27 @@ namespace gsq = gufo::ext::gsq;
 namespace generated =
     gufo::ext::generated::extension_qwen38_flash_next_flavors;
 
-/// Flavor storage: routed expert slabs in the flavor codebooks, or a PLE
-/// table in Q5_1 (a quantization the host PLE reader does not decode).
+/// Flash-Next container metadata: the architecture and width this provider
+/// serves. Keeps the probe from claiming other Qwen-family models that happen
+/// to contain a storage type core does not bind.
+bool IsFlashNextReader(const gufo::core::GgufReader& reader) {
+  const auto architecture =
+      reader.GetMetadataString("general.architecture").value_or("");
+  if (architecture != "qwen4exp") return false;
+  const auto width = reader.GetMetadataUint32("qwen4exp.embedding_length");
+  if (width.has_value() && *width != 2560) return false;
+  const auto block_count = reader.GetMetadataUint32("qwen4exp.block_count");
+  const auto nextn_layers =
+      reader.GetMetadataUint32("qwen4exp.nextn_predict_layers").value_or(0);
+  return block_count.has_value() && nextn_layers < *block_count;
+}
+
+/// Flavor storage: routed expert slabs in the flavor codebooks, a PLE table
+/// in Q5_1 (a quantization the host PLE reader does not decode), or Q5_0
+/// (Orca's mixed Q4_K_M stores routed down projections and several dense/mixer
+/// tensors in it, which core cannot bind).
 bool ProbeReader(const gufo::core::GgufReader& reader) {
+  if (!IsFlashNextReader(reader)) return false;
   for (const auto& tensor : reader.GetTensors()) {
     const std::string_view name = tensor.name;
     const bool expert =
@@ -39,6 +57,7 @@ bool ProbeReader(const gufo::core::GgufReader& reader) {
         tensor.type == gufo::core::GgmlType::kIQ2_S ||
         tensor.type == gufo::core::GgmlType::kIQ4_XS;
     if (expert && flavor) return true;
+    if (tensor.type == gufo::core::GgmlType::kQ5_0) return true;
     if (name == "per_layer_token_embd.weight" &&
         tensor.type == gufo::core::GgmlType::kQ5_1) {
       return true;

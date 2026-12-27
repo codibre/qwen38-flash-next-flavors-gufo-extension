@@ -125,6 +125,11 @@ struct Q5_1Block {
 };
 static_assert(sizeof(Q5_1Block) == 24, "block_q5_1 must be 24 bytes");
 
+/// block_q5_0: d (F16), 32 high bits, 16 bytes of low nibbles (22 bytes).
+/// It dequantizes as q5_1 with m = -16 * d, so the compute path stages a
+/// 24-byte Q5_1-shaped block in LDS.
+constexpr std::size_t kQ5_0BlockBytes = 22;
+
 // Routed F16 WMMA expert GEMM. The int8 kernel above pays a float epilogue
 // and an activation-sum correction every K block because the per-32 scales
 // of both operands sit outside the integer dot product; here the weights are
@@ -172,6 +177,7 @@ template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
   return kType == WeightType::kQ4_K      ? (k / 256) * sizeof(Q4KBlock)
          : kType == WeightType::kQ5_K    ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kQ5_0    ? (k / 32) * kQ5_0BlockBytes
          : kType == WeightType::kQ5_1    ? (k / 32) * sizeof(Q5_1Block)
          : kType == WeightType::kIQ4_NL  ? (k / 32) * kIq4NlBlockBytes
          : kType == WeightType::kIQ3_XXS ? (k / 256) * kIq3xxsBlockBytes
@@ -241,7 +247,9 @@ __launch_bounds__(256) __global__
   static_assert(BK == 2, "one stage is one 32-byte Q4_K nibble group");
   constexpr int kTokTiles = BN / 16;
   constexpr int kWaveRowTiles = BM / 128;  // 16-row tiles per wave
-  constexpr bool kQ5 = kType == WeightType::kQ5_1;
+  constexpr bool kQ5 = kType == WeightType::kQ5_1 ||
+                       kType == WeightType::kQ5_0;
+  constexpr bool kQ5_0 = kType == WeightType::kQ5_0;
   constexpr bool kQ5K = kType == WeightType::kQ5_K;
   constexpr bool kQ8 = kType == WeightType::kQ8_0;
   constexpr bool kIQ4 = kType == WeightType::kIQ4_NL;
@@ -347,14 +355,17 @@ __launch_bounds__(256) __global__
   int f_sb32[kWaveRowTiles];            ///< Q4_K: the K block in its superblock
   constexpr int kActFetch = BN <= 64 ? 2 : 4;
   uint4 a_data[kActFetch];
-  // Q5_1 chunk c is part c % kQ5Parts of row c / kQ5Parts.
+  // Q5_1 chunk c is part c % kQ5Parts of row c / kQ5Parts. Q5_0's 22-byte
+  // blocks are not 16-byte aligned: each of the first 2*BM threads stages
+  // one (row, K block) as a Q5_1-shaped 24-byte block in LDS, with
+  // m = -16 * d so the Q5_1 compute path decodes it unchanged.
   constexpr int kQ5Parts = kQ5Bytes / 16;
   constexpr int kQ5Chunks = BM * kQ5Parts;
   constexpr int kQ5Fetch = kQ5 ? (kQ5Chunks + 255) / 256 : 1;
   static_assert(!kQ5 || kQ5Bytes % 16 == 0);
   const std::uint8_t* q5_src[kQ5Fetch];
   uint4 f_q5[kQ5Fetch];
-  if constexpr (kQ5) {
+  if constexpr (kQ5 && !kQ5_0) {
 #pragma unroll
     for (int i = 0; i < kQ5Fetch; ++i) {
       const int chunk = tid + (i * 256);
@@ -366,6 +377,25 @@ __launch_bounds__(256) __global__
                             ((chunk % kQ5Parts) * 16)
                       : nullptr;
     }
+  }
+  constexpr int kQ5_0Pairs = BM * BK;
+  static_assert(!kQ5_0 || kQ5_0Pairs <= 256,
+                "Q5_0 stage expects at most one block per thread");
+  const std::uint8_t* q5_0_src = nullptr;
+  uint2 f_q5_0[3];
+  if constexpr (kQ5_0) {
+    const int row_local = tid >> 1;
+    const int kb_local = tid & 1;
+    if (tid < kQ5_0Pairs) {
+      const int r = r_block + row_local;
+      q5_0_src = w_expert +
+                 (static_cast<std::size_t>(r < m_i ? r : m_i - 1) *
+                  row_bytes) +
+                 (kb_local * static_cast<int>(kQ5_0BlockBytes));
+    }
+    f_q5_0[0] = make_uint2(0u, 0u);
+    f_q5_0[1] = make_uint2(0u, 0u);
+    f_q5_0[2] = make_uint2(0u, 0u);
   }
 
   // Activation fetch: BN tokens x (BK * 64) bytes per stage in 16-byte
@@ -396,12 +426,32 @@ __launch_bounds__(256) __global__
   };
 
   const auto fetch_stage = [&](int kb0) {
-    if constexpr (kQ5) {
+    if constexpr (kQ5 && !kQ5_0) {
 #pragma unroll
       for (int i = 0; i < kQ5Fetch; ++i) {
         f_q5[i] = q5_src[i] != nullptr
                       ? *reinterpret_cast<const uint4*>(q5_src[i] + (kb0 * 24))
                       : make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
+    if constexpr (kQ5_0) {
+      if (q5_0_src != nullptr) {
+        const std::uint8_t* blk =
+            q5_0_src + (kb0 * static_cast<int>(kQ5_0BlockBytes));
+        std::uint16_t dbits = 0;
+        __builtin_memcpy(&dbits, blk, 2);
+        const __half d = __builtin_bit_cast(__half, dbits);
+        std::uint32_t qh = 0;
+        __builtin_memcpy(&qh, blk + 2, 4);
+        std::uint32_t qs_lo[2];
+        std::uint32_t qs_hi[2];
+        __builtin_memcpy(qs_lo, blk + 6, 8);
+        __builtin_memcpy(qs_hi, blk + 14, 8);
+        const __half m = __hmul(d, __float2half_rn(-16.0F));
+        const __half2 dm = __halves2half2(d, m);
+        f_q5_0[0] = make_uint2(__builtin_bit_cast(std::uint32_t, dm), qh);
+        f_q5_0[1] = make_uint2(qs_lo[0], qs_lo[1]);
+        f_q5_0[2] = make_uint2(qs_hi[0], qs_hi[1]);
       }
     }
 #pragma unroll
@@ -579,11 +629,21 @@ __launch_bounds__(256) __global__
   };
 
   const auto commit_stage = [&]() {
-    if constexpr (kQ5) {
+    if constexpr (kQ5 && !kQ5_0) {
 #pragma unroll
       for (int i = 0; i < kQ5Fetch; ++i) {
         if (q5_src[i] != nullptr)
           s_codes[tid + (i * 256)] = f_q5[i];
+      }
+    }
+    if constexpr (kQ5_0) {
+      if (tid < kQ5_0Pairs) {
+        const int row_local = tid >> 1;
+        const int kb_local = tid & 1;
+        std::uint8_t* dst = lds + (row_local * kQ5Bytes) + (kb_local * 24);
+        *reinterpret_cast<uint2*>(dst) = f_q5_0[0];
+        *reinterpret_cast<uint2*>(dst + 8) = f_q5_0[1];
+        *reinterpret_cast<uint2*>(dst + 16) = f_q5_0[2];
       }
     }
 #pragma unroll
@@ -1720,6 +1780,12 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
   switch (type) {
     case WeightType::kQ4_K:
       hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ4_K, kBM, BN, kBK>),
+                         grid, dim3(kThreads), 0, stream, w, x, tiles,
+                         pad_bounds, x_rows, rows_token, rows_slot, used, swiglu_gate, out,
+                         out_half, m, k);
+      return true;
+    case WeightType::kQ5_0:
+      hipLaunchKernelGGL((RoutedF16GEMMKernel<WeightType::kQ5_0, kBM, BN, kBK>),
                          grid, dim3(kThreads), 0, stream, w, x, tiles,
                          pad_bounds, x_rows, rows_token, rows_slot, used, swiglu_gate, out,
                          out_half, m, k);
